@@ -1,90 +1,227 @@
-import requests
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Optional, List, Dict, Any
+
 import pandas as pd
-import streamlit as st
+from fastapi import FastAPI, Query
+from fastapi.middleware.cors import CORSMiddleware
 
-API_BASE = "http://127.0.0.1:8000"
+# ----------------------------
+# Paths (adjust if needed)
+# ----------------------------
+BASE_DIR = Path(__file__).resolve().parents[1]  # .../environment
+DATA_DIR = BASE_DIR / "data_processed"
 
-st.set_page_config(page_title="MetBoard", layout="wide")
+DAILY_FILE = DATA_DIR / "weather_daily_dashboard_optimized.parquet"
+MONTHLY_FILE = DATA_DIR / "weather_monthly_dashboard_optimized.parquet"
 
-st.title("MetBoard — Historical Climate Insights")
+# ----------------------------
+# App + CORS (important for Live Server)
+# ----------------------------
+app = FastAPI(title="MetBoard API", version="0.2.0")
 
-# ---- Load cities for dropdown ----
-@st.cache_data
-def load_cities():
-    r = requests.get(f"{API_BASE}/cities", timeout=60)
-    r.raise_for_status()
-    return pd.DataFrame(r.json())
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],  # dev only
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
 
-cities_df = load_cities()
 
-st.sidebar.header("Filters")
+# ----------------------------
+# Helpers
+# ----------------------------
+def _read_parquet(path: Path) -> pd.DataFrame:
+    if not path.exists():
+        raise FileNotFoundError(f"Missing file: {path}")
+    return pd.read_parquet(path)
 
-# continent -> country -> city dropdowns
-continents = ["All"] + sorted([c for c in cities_df["continent"].dropna().unique()])
-continent = st.sidebar.selectbox("Continent", continents)
 
-filtered = cities_df.copy()
-if continent != "All":
-    filtered = filtered[filtered["continent"] == continent]
+def _safe_str(x) -> str:
+    if pd.isna(x):
+        return ""
+    return str(x)
 
-countries = ["All"] + sorted([c for c in filtered["country"].dropna().unique()])
-country = st.sidebar.selectbox("Country", countries)
 
-if country != "All":
-    filtered = filtered[filtered["country"] == country]
+@app.get("/")
+def root():
+    return {
+        "message": "MetBoard API running",
+        "endpoints": ["/docs", "/cities", "/weather", "/weather-monthly"],
+        "files": {
+            "daily": str(DAILY_FILE),
+            "monthly": str(MONTHLY_FILE),
+        },
+    }
 
-city_names = sorted(filtered["city_name"].dropna().unique())
-city_name = st.sidebar.selectbox("City", city_names)
 
-# Get station_id for selected city (take first match)
-station_id = int(filtered[filtered["city_name"] == city_name]["station_id"].iloc[0])
+# ----------------------------
+# Cities (LIMITED list for dropdown/autocomplete)
+# ----------------------------
+@app.get("/cities")
+def get_cities(
+    limit: int = Query(300, ge=1, le=2000),
+    q: Optional[str] = Query(None, description="Search text for city_name"),
+    country: Optional[str] = Query(None),
+    continent: Optional[str] = Query(None),
+):
+    """
+    Returns a LIMITED list of unique cities for filters/autocomplete.
+    Fields: station_id, city_name, country, continent
+    """
 
-freq = st.sidebar.selectbox("Frequency", ["daily", "monthly"], index=0)
+    df = _read_parquet(DAILY_FILE)
 
-start = st.sidebar.text_input("Start (YYYY-MM-DD)", value="")
-end = st.sidebar.text_input("End (YYYY-MM-DD)", value="")
+    # Make sure columns exist (handle small differences)
+    # expected: station_id, city_name, country, continent
+    needed = ["station_id", "city_name", "country", "continent"]
+    missing = [c for c in needed if c not in df.columns]
+    if missing:
+        return {
+            "error": f"Missing columns in daily parquet: {missing}",
+            "columns_found": df.columns.tolist(),
+        }
 
-# ---- Fetch weather data ----
-params = {"station_id": station_id}
-if start.strip():
-    params["start"] = start.strip()
-if end.strip():
-    params["end"] = end.strip()
+    cities = df[needed].dropna(subset=["station_id", "city_name"]).drop_duplicates()
 
-endpoint = "/weather" if freq == "daily" else "/weather-monthly"
+    # Optional filters
+    if continent:
+        cities = cities[cities["continent"] == continent]
+    if country:
+        cities = cities[cities["country"] == country]
+    if q:
+        q_low = q.strip().lower()
+        cities = cities[cities["city_name"].str.lower().str.contains(q_low, na=False)]
 
-r = requests.get(f"{API_BASE}{endpoint}", params=params, timeout=60)
-r.raise_for_status()
-data = pd.DataFrame(r.json())
+    cities = cities.sort_values(["country", "city_name"]).head(limit)
 
-if data.empty:
-    st.warning("No data returned for this selection.")
-    st.stop()
+    return [
+        {
+            "station_id": int(r["station_id"]),
+            "city_name": _safe_str(r["city_name"]),
+            "country": _safe_str(r["country"]),
+            "continent": _safe_str(r["continent"]),
+        }
+        for _, r in cities.iterrows()
+    ]
 
-# Normalize date column name
-date_col = "date" if "date" in data.columns else "month"
-data[date_col] = pd.to_datetime(data[date_col])
 
-st.subheader(f"{city_name} — {country} ({continent})")
+# ----------------------------
+# Daily weather
+# ----------------------------
+@app.get("/weather")
+def get_weather(
+    station_id: int = Query(...),
+    start: Optional[str] = Query(None, description="YYYY-MM-DD"),
+    end: Optional[str] = Query(None, description="YYYY-MM-DD"),
+):
+    """
+    Returns daily records for one city/station_id.
+    Expected columns: date, tavg, prcp (or avg_temp_c, precipitation_mm)
+    """
+    df = _read_parquet(DAILY_FILE)
 
-# Summary cards
-col1, col2, col3 = st.columns(3)
-col1.metric("Avg Temp (°C)", f"{data['tavg'].mean():.2f}")
-col2.metric("Total Precip (mm)", f"{data['prcp'].sum():.2f}")
-col3.metric("Records", f"{len(data):,}")
+    # normalize columns (support both naming styles)
+    # required minimum: station_id, date, tavg/prcp OR avg_temp_c/precipitation_mm
+    if "date" not in df.columns:
+        return {"error": "Missing 'date' column", "columns_found": df.columns.tolist()}
 
-# Charts
-left, right = st.columns(2)
+    df["date"] = pd.to_datetime(df["date"])
 
-with left:
-    st.write("Temperature Trend")
-    chart_df = data[[date_col, "tavg"]].sort_values(date_col).set_index(date_col)
-    st.line_chart(chart_df)
+    # pick temp column
+    if "tavg" in df.columns:
+        temp_col = "tavg"
+    elif "avg_temp_c" in df.columns:
+        temp_col = "avg_temp_c"
+    else:
+        return {"error": "Missing temperature column", "columns_found": df.columns.tolist()}
 
-with right:
-    st.write("Precipitation Trend")
-    chart_df = data[[date_col, "prcp"]].sort_values(date_col).set_index(date_col)
-    st.line_chart(chart_df)
+    # pick precip column
+    if "prcp" in df.columns:
+        prcp_col = "prcp"
+    elif "precipitation_mm" in df.columns:
+        prcp_col = "precipitation_mm"
+    else:
+        return {"error": "Missing precipitation column", "columns_found": df.columns.tolist()}
 
-st.write("Raw Data Preview")
-st.dataframe(data.head(50))
+    city_cols = [c for c in ["city_name", "country", "continent"] if c in df.columns]
+
+    out = df[df["station_id"] == station_id].copy()
+
+    if start:
+        out = out[out["date"] >= pd.to_datetime(start)]
+    if end:
+        out = out[out["date"] <= pd.to_datetime(end)]
+
+    out = out.sort_values("date")
+
+    # build response
+    rows = []
+    for _, r in out.iterrows():
+        item = {
+            "station_id": int(r["station_id"]),
+            "date": r["date"].date().isoformat(),
+            "tavg": None if pd.isna(r[temp_col]) else float(r[temp_col]),
+            "prcp": None if pd.isna(r[prcp_col]) else float(r[prcp_col]),
+        }
+        for c in city_cols:
+            item[c] = _safe_str(r[c])
+        rows.append(item)
+
+    return rows
+
+
+# ----------------------------
+# Monthly weather (optional)
+# ----------------------------
+@app.get("/weather-monthly")
+def get_weather_monthly(
+    station_id: int = Query(...),
+    start: Optional[str] = Query(None, description="YYYY-MM"),
+    end: Optional[str] = Query(None, description="YYYY-MM"),
+):
+    """
+    Returns monthly records for one city/station_id.
+    Expected columns: month OR date, tavg/prcp (or avg_temp_c/precipitation_mm)
+    """
+    df = _read_parquet(MONTHLY_FILE)
+
+    # normalize date/month column
+    if "month" in df.columns:
+        df["month"] = pd.to_datetime(df["month"])
+        date_col = "month"
+    elif "date" in df.columns:
+        df["date"] = pd.to_datetime(df["date"])
+        date_col = "date"
+    else:
+        return {"error": "Missing month/date column", "columns_found": df.columns.tolist()}
+
+    # normalize metric cols
+    temp_col = "tavg" if "tavg" in df.columns else ("avg_temp_c" if "avg_temp_c" in df.columns else None)
+    prcp_col = "prcp" if "prcp" in df.columns else ("precipitation_mm" if "precipitation_mm" in df.columns else None)
+
+    if not temp_col or not prcp_col:
+        return {"error": "Missing temp/prcp columns", "columns_found": df.columns.tolist()}
+
+    out = df[df["station_id"] == station_id].copy()
+
+    if start:
+        out = out[out[date_col] >= pd.to_datetime(start)]
+    if end:
+        out = out[out[date_col] <= pd.to_datetime(end)]
+
+    out = out.sort_values(date_col)
+
+    rows = []
+    for _, r in out.iterrows():
+        rows.append(
+            {
+                "station_id": int(r["station_id"]),
+                "month": r[date_col].strftime("%Y-%m"),
+                "tavg": None if pd.isna(r[temp_col]) else float(r[temp_col]),
+                "prcp": None if pd.isna(r[prcp_col]) else float(r[prcp_col]),
+            }
+        )
+    return rows

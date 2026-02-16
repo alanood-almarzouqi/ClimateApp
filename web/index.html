@@ -1,0 +1,411 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>MetBoard — Historical Climate Insights</title>
+
+  <!-- Tailwind CDN -->
+  <script src="https://cdn.tailwindcss.com"></script>
+
+  <!-- Chart.js -->
+  <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script>
+</head>
+
+<body class="bg-slate-100">
+  <!-- Header -->
+  <div class="bg-blue-600 text-white">
+    <div class="max-w-6xl mx-auto px-6 py-6 flex items-start justify-between">
+      <div>
+        <div class="text-3xl font-bold">MetBoard</div>
+        <div class="text-sm opacity-90">Historical Climate Insights Portal</div>
+      </div>
+      <div class="text-sm opacity-90" id="statusText">Loading…</div>
+    </div>
+  </div>
+
+  <div class="max-w-6xl mx-auto px-6 py-6 space-y-6">
+
+    <!-- Filters Card -->
+    <div class="bg-white rounded-xl shadow p-6">
+      <div class="grid grid-cols-1 md:grid-cols-5 gap-4 items-end">
+
+        <!-- Search City (autocomplete) -->
+        <div class="md:col-span-1">
+          <label class="block text-sm font-semibold mb-1">Search City</label>
+          <input id="cityInput" class="w-full border rounded-lg px-3 py-2" placeholder="Start typing…" list="cityList" />
+          <datalist id="cityList"></datalist>
+        </div>
+
+        <!-- Country dropdown -->
+        <div class="md:col-span-1">
+          <label class="block text-sm font-semibold mb-1">Country</label>
+          <select id="countrySelect" class="w-full border rounded-lg px-3 py-2">
+            <option value="">All Countries</option>
+          </select>
+        </div>
+
+        <!-- Start Year -->
+        <div class="md:col-span-1">
+          <label class="block text-sm font-semibold mb-1">Start Year</label>
+          <input id="startYear" type="number" class="w-full border rounded-lg px-3 py-2" value="2013" />
+        </div>
+
+        <!-- End Year -->
+        <div class="md:col-span-1">
+          <label class="block text-sm font-semibold mb-1">End Year</label>
+          <input id="endYear" type="number" class="w-full border rounded-lg px-3 py-2" value="2023" />
+        </div>
+
+        <!-- Threshold -->
+        <div class="md:col-span-1">
+          <label class="block text-sm font-semibold mb-1">Heat Alert Threshold (°C)</label>
+          <div class="flex gap-3">
+            <input id="threshold" type="number" class="w-full border rounded-lg px-3 py-2" value="35" />
+            <button id="applyBtn" class="bg-blue-600 hover:bg-blue-700 text-white rounded-lg px-5 py-2 font-semibold">
+              Apply
+            </button>
+          </div>
+        </div>
+      </div>
+
+      <!-- Frequency selectors -->
+      <div class="mt-4 flex gap-3 items-center">
+        <span class="text-sm font-semibold">View:</span>
+        <button id="btnDaily" class="px-3 py-1 rounded-full bg-blue-600 text-white text-sm">Daily</button>
+        <button id="btnMonthly" class="px-3 py-1 rounded-full bg-slate-200 text-slate-800 text-sm">Monthly</button>
+        <button id="btnYearly" class="px-3 py-1 rounded-full bg-slate-200 text-slate-800 text-sm">Yearly</button>
+        <span class="ml-auto text-xs text-slate-500" id="hintText"></span>
+      </div>
+    </div>
+
+    <!-- City Context Card -->
+    <div class="bg-white rounded-xl shadow p-6 flex items-center justify-between">
+      <div>
+        <div class="text-2xl font-bold" id="cityTitle">Select a city</div>
+        <div class="text-sm text-slate-600" id="citySub">—</div>
+        <div class="text-sm text-blue-600 mt-1" id="rangeText"></div>
+      </div>
+
+      <div class="hidden md:flex items-center gap-3">
+        <span id="badge" class="px-4 py-2 rounded-full bg-red-100 text-red-700 font-semibold hidden">
+          Heat Records Detected
+        </span>
+      </div>
+    </div>
+
+    <!-- KPIs -->
+    <div class="grid grid-cols-1 md:grid-cols-3 gap-4">
+      <div class="bg-white rounded-xl shadow p-5">
+        <div class="text-sm text-slate-600">Avg Temp (°C)</div>
+        <div class="text-3xl font-bold mt-1" id="kpiTemp">—</div>
+      </div>
+      <div class="bg-white rounded-xl shadow p-5">
+        <div class="text-sm text-slate-600">Total Precip (mm)</div>
+        <div class="text-3xl font-bold mt-1" id="kpiPrcp">—</div>
+      </div>
+      <div class="bg-white rounded-xl shadow p-5">
+        <div class="text-sm text-slate-600">Records</div>
+        <div class="text-3xl font-bold mt-1" id="kpiCount">—</div>
+      </div>
+    </div>
+
+    <!-- Charts -->
+    <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
+      <div class="bg-white rounded-xl shadow p-5">
+        <div class="font-bold mb-2">Temperature</div>
+        <canvas id="tempChart"></canvas>
+      </div>
+      <div class="bg-white rounded-xl shadow p-5">
+        <div class="font-bold mb-2">Precipitation</div>
+        <canvas id="prcpChart"></canvas>
+      </div>
+    </div>
+
+  </div>
+
+  <script>
+    const API_BASE = "http://127.0.0.1:8000";
+
+    let cities = [];
+    let selectedCity = null;
+
+    let mode = "daily"; // daily | monthly | yearly
+
+    const el = (id) => document.getElementById(id);
+
+    const statusText = el("statusText");
+    const hintText = el("hintText");
+
+    const cityInput = el("cityInput");
+    const cityList = el("cityList");
+    const countrySelect = el("countrySelect");
+    const startYear = el("startYear");
+    const endYear = el("endYear");
+    const threshold = el("threshold");
+    const applyBtn = el("applyBtn");
+
+    const cityTitle = el("cityTitle");
+    const citySub = el("citySub");
+    const rangeText = el("rangeText");
+    const badge = el("badge");
+
+    const kpiTemp = el("kpiTemp");
+    const kpiPrcp = el("kpiPrcp");
+    const kpiCount = el("kpiCount");
+
+    // Charts
+    const tempCtx = el("tempChart");
+    const prcpCtx = el("prcpChart");
+    let tempChart = null;
+    let prcpChart = null;
+
+    function setMode(newMode) {
+      mode = newMode;
+      el("btnDaily").className   = "px-3 py-1 rounded-full text-sm " + (mode==="daily"   ? "bg-blue-600 text-white" : "bg-slate-200 text-slate-800");
+      el("btnMonthly").className = "px-3 py-1 rounded-full text-sm " + (mode==="monthly" ? "bg-blue-600 text-white" : "bg-slate-200 text-slate-800");
+      el("btnYearly").className  = "px-3 py-1 rounded-full text-sm " + (mode==="yearly"  ? "bg-blue-600 text-white" : "bg-slate-200 text-slate-800");
+
+      hintText.textContent =
+        mode === "daily" ? "Daily records" :
+        mode === "monthly" ? "Monthly aggregates" :
+        "Yearly aggregates";
+
+      if (selectedCity) runQuery();
+    }
+
+    el("btnDaily").onclick = () => setMode("daily");
+    el("btnMonthly").onclick = () => setMode("monthly");
+    el("btnYearly").onclick = () => setMode("yearly");
+
+    function isoStartEndFromYears() {
+      const s = Number(startYear.value || 2013);
+      const e = Number(endYear.value || 2023);
+      const startISO = `${s}-01-01`;
+      const endISO   = `${e}-12-31`;
+      return { startISO, endISO };
+    }
+
+    async function loadCities() {
+      try {
+        statusText.textContent = "Loading cities…";
+        const res = await fetch(`${API_BASE}/cities?limit=1500`);
+        if (!res.ok) throw new Error("Cities fetch failed");
+
+        cities = await res.json();
+        if (!Array.isArray(cities)) throw new Error("Cities response not array");
+
+        // datalist for autocomplete
+        cityList.innerHTML = "";
+        for (const c of cities) {
+          const opt = document.createElement("option");
+          opt.value = c.city_name;
+          cityList.appendChild(opt);
+        }
+
+        // countries dropdown
+        const countries = [...new Set(cities.map(c => c.country).filter(Boolean))].sort();
+        countrySelect.innerHTML = `<option value="">All Countries</option>`;
+        for (const name of countries) {
+          const opt = document.createElement("option");
+          opt.value = name;
+          opt.textContent = name;
+          countrySelect.appendChild(opt);
+        }
+
+        statusText.textContent = `${cities.length} cities loaded`;
+      } catch (err) {
+        console.error(err);
+        statusText.textContent = "Failed to load cities (check API)";
+      }
+    }
+
+    function pickCityFromInput() {
+      const name = cityInput.value?.trim();
+      if (!name) return null;
+
+      const country = countrySelect.value;
+
+      // If country selected, prefer match inside it
+      if (country) {
+        const inCountry = cities.find(c => c.city_name === name && c.country === country);
+        if (inCountry) return inCountry;
+      }
+
+      // Otherwise first exact match
+      return cities.find(c => c.city_name === name) || null;
+    }
+
+    function renderCityContext() {
+      const { startISO, endISO } = isoStartEndFromYears();
+
+      if (!selectedCity) {
+        cityTitle.textContent = "Select a city";
+        citySub.textContent = "—";
+        rangeText.textContent = "";
+        return;
+      }
+
+      cityTitle.textContent = selectedCity.city_name;
+      citySub.textContent = `${selectedCity.country} | ${selectedCity.continent}`;
+      rangeText.textContent = `Data range: ${startISO} → ${endISO}`;
+    }
+
+    function aggregateYearly(rows) {
+      // rows = [{date, tavg, prcp}, ...]
+      const map = new Map();
+      for (const r of rows) {
+        const y = String(r.date).slice(0, 4);
+        if (!map.has(y)) map.set(y, { year: y, tavg_sum: 0, tavg_n: 0, prcp_sum: 0, prcp_n: 0 });
+        const obj = map.get(y);
+        if (typeof r.tavg === "number") { obj.tavg_sum += r.tavg; obj.tavg_n += 1; }
+        if (typeof r.prcp === "number") { obj.prcp_sum += r.prcp; obj.prcp_n += 1; }
+      }
+      const out = [...map.values()].sort((a,b)=>a.year.localeCompare(b.year)).map(o => ({
+        label: o.year,
+        tavg: o.tavg_n ? (o.tavg_sum / o.tavg_n) : null,
+        prcp: o.prcp_sum, // yearly total precipitation
+      }));
+      return out;
+    }
+
+    function buildCharts(labels, temps, prcps) {
+      if (tempChart) tempChart.destroy();
+      if (prcpChart) prcpChart.destroy();
+
+      tempChart = new Chart(tempCtx, {
+        type: "line",
+        data: {
+          labels,
+          datasets: [{
+            label: "Avg Temp (°C)",
+            data: temps,
+            tension: 0.25
+          }]
+        }
+      });
+
+      prcpChart = new Chart(prcpCtx, {
+        type: "bar",
+        data: {
+          labels,
+          datasets: [{
+            label: "Precip (mm)",
+            data: prcps
+          }]
+        }
+      });
+    }
+
+    function renderKPIs(rows) {
+      const temps = rows.map(r => r.tavg).filter(v => typeof v === "number");
+      const prcps = rows.map(r => r.prcp).filter(v => typeof v === "number");
+
+      const avgTemp = temps.length ? (temps.reduce((a,b)=>a+b,0) / temps.length) : null;
+      const totalPrcp = prcps.length ? prcps.reduce((a,b)=>a+b,0) : null;
+
+      kpiTemp.textContent = avgTemp === null ? "—" : avgTemp.toFixed(2);
+      kpiPrcp.textContent = totalPrcp === null ? "—" : totalPrcp.toFixed(2);
+      kpiCount.textContent = rows.length ? rows.length.toLocaleString() : "—";
+
+      // Threshold badge
+      const th = Number(threshold.value || 35);
+      const anyHot = temps.some(t => t >= th);
+      badge.classList.toggle("hidden", !anyHot);
+    }
+
+    async function runQuery() {
+      try {
+        renderCityContext();
+
+        if (!selectedCity) return;
+
+        const { startISO, endISO } = isoStartEndFromYears();
+
+        statusText.textContent = "Loading data…";
+
+        if (mode === "monthly") {
+          // monthly API expects YYYY-MM (we’ll pass start/end)
+          const startM = startISO.slice(0, 7);
+          const endM = endISO.slice(0, 7);
+
+          const res = await fetch(`${API_BASE}/weather-monthly?station_id=${selectedCity.station_id}&start=${startM}&end=${endM}`);
+          if (!res.ok) throw new Error("Monthly fetch failed");
+          const rows = await res.json();
+
+          // rows: {month, tavg, prcp}
+          const labels = rows.map(r => r.month);
+          const temps = rows.map(r => r.tavg);
+          const prcps = rows.map(r => r.prcp);
+
+          renderKPIs(rows.map(r => ({ tavg: r.tavg, prcp: r.prcp })));
+          buildCharts(labels, temps, prcps);
+
+          statusText.textContent = "OK";
+          return;
+        }
+
+        // daily (and yearly derived from daily)
+        const res = await fetch(`${API_BASE}/weather?station_id=${selectedCity.station_id}&start=${startISO}&end=${endISO}`);
+        if (!res.ok) throw new Error("Daily fetch failed");
+        const daily = await res.json();
+
+        if (mode === "yearly") {
+          const yearly = aggregateYearly(daily);
+          const labels = yearly.map(r => r.label);
+          const temps = yearly.map(r => r.tavg);
+          const prcps = yearly.map(r => r.prcp);
+
+          renderKPIs(yearly.map(r => ({ tavg: r.tavg, prcp: r.prcp })));
+          buildCharts(labels, temps, prcps);
+          statusText.textContent = "OK";
+          return;
+        }
+
+        // daily charts
+        const labels = daily.map(r => r.date);
+        const temps = daily.map(r => r.tavg);
+        const prcps = daily.map(r => r.prcp);
+
+        renderKPIs(daily);
+        buildCharts(labels, temps, prcps);
+
+        statusText.textContent = "OK";
+      } catch (err) {
+        console.error(err);
+        statusText.textContent = "Failed to load data (check API)";
+      }
+    }
+
+    // Events
+    cityInput.addEventListener("change", () => {
+      selectedCity = pickCityFromInput();
+      renderCityContext();
+    });
+
+    countrySelect.addEventListener("change", () => {
+      // if a city is typed, try re-pick with country filter
+      selectedCity = pickCityFromInput();
+      renderCityContext();
+    });
+
+    applyBtn.onclick = () => {
+      selectedCity = pickCityFromInput();
+      renderCityContext();
+      runQuery();
+    };
+
+    // Init
+    (async function init() {
+      await loadCities();
+      // auto select first city to show something
+      if (cities.length) {
+        selectedCity = cities[0];
+        cityInput.value = selectedCity.city_name;
+        renderCityContext();
+        runQuery();
+      }
+    })();
+  </script>
+</body>
+</html>

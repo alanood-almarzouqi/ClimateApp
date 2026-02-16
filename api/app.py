@@ -2,8 +2,17 @@ from fastapi import FastAPI, Query
 import pandas as pd
 import numpy as np
 from pathlib import Path
+from fastapi.middleware.cors import CORSMiddleware 
 
 app = FastAPI(title="MetBoard API", version="0.1.0")
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=True,  # Allow all origins for simplicity
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
 
 # Paths
 BASE_DIR = Path(__file__).resolve().parents[1]  # .../environment
