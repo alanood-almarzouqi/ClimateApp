@@ -1,210 +1,537 @@
 const API_BASE = "http://127.0.0.1:8000";
 
-// UI elements
-const citiesCountEl = document.getElementById("citiesCount");
-const citiesListEl = document.getElementById("citiesList");
-const citySearchEl = document.getElementById("citySearch");
-const countrySelectEl = document.getElementById("countrySelect");
-const yearStartEl = document.getElementById("yearStart");
-const yearEndEl = document.getElementById("yearEnd");
-const thresholdEl = document.getElementById("threshold");
-const applyBtn = document.getElementById("applyBtn");
+const cache = new Map();
 
-const cityTitleEl = document.getElementById("cityTitle");
-const cityMetaEl = document.getElementById("cityMeta");
-const dataAvailableEl = document.getElementById("dataAvailable");
-const heatBadgeEl = document.getElementById("heatBadge");
+async function cachedFetchJson(url) {
+  if (cache.has(url)) return cache.get(url);
 
-const kpiTempEl = document.getElementById("kpiTemp");
-const kpiPrcpEl = document.getElementById("kpiPrcp");
-const kpiRowsEl = document.getElementById("kpiRows");
-const heatListEl = document.getElementById("heatList");
+  const promise = fetch(url).then(async (res) => {
+    if (!res.ok) throw new Error(`Fetch failed ${res.status}: ${url}`);
+    return res.json();
+  });
 
-let allCities = [];
+  cache.set(url, promise);
+  return promise;
+}
+
+let cities = [];
+let selectedCity = null;
+let mode = "daily";
+let currentHeatBaseData = [];
+
+const el = (id) => document.getElementById(id);
+
+const statusText = el("statusText");
+const hintText = el("hintText");
+
+const cityInput = el("cityInput");
+const cityList = el("cityList");
+const countrySelect = el("countrySelect");
+const startYear = el("startYear");
+const endYear = el("endYear");
+const threshold = el("threshold");
+const applyBtn = el("applyBtn");
+
+const cityTitle = el("cityTitle");
+const citySub = el("citySub");
+const rangeText = el("rangeText");
+const badge = el("badge");
+
+const kpiTemp = el("kpiTemp");
+const kpiPrcp = el("kpiPrcp");
+const kpiCount = el("kpiCount");
+
+const normalsBody = el("normalsBody");
+const heatSubtitle = el("heatSubtitle");
+const heatYearBody = el("heatYearBody");
+const heatDateList = el("heatDateList");
+
+const tempCtx = el("tempChart");
+const prcpCtx = el("prcpChart");
+
 let tempChart = null;
 let prcpChart = null;
 
-// -------- helpers --------
-async function fetchJSON(url) {
-  const res = await fetch(url);
-  if (!res.ok) throw new Error(`HTTP ${res.status} - ${url}`);
-  return res.json();
+function yearSpan() {
+  const s = Number(startYear.value || 2013);
+  const e = Number(endYear.value || 2023);
+  return Math.abs(e - s) + 1;
 }
 
-function unique(arr) {
-  return [...new Set(arr)];
-}
+function setMode(newMode) {
+  mode = newMode;
 
-function toISODateRange(yStart, yEnd) {
-  const start = `${yStart}-01-01`;
-  const end = `${yEnd}-12-31`;
-  return { start, end };
-}
+  el("btnDaily").className = "px-3 py-1 rounded-full text-sm " + (mode === "daily" ? "bg-blue-600 text-white" : "bg-slate-200 text-slate-800");
+  el("btnMonthly").className = "px-3 py-1 rounded-full text-sm " + (mode === "monthly" ? "bg-blue-600 text-white" : "bg-slate-200 text-slate-800");
+  el("btnYearly").className = "px-3 py-1 rounded-full text-sm " + (mode === "yearly" ? "bg-blue-600 text-white" : "bg-slate-200 text-slate-800");
 
-function safeNumber(x) {
-  const n = Number(x);
-  return Number.isFinite(n) ? n : null;
-}
-
-// -------- load cities --------
-async function loadCities() {
-  // Your API must return: [{station_id, city_name, country, continent}, ...]
-  const cities = await fetchJSON(`${API_BASE}/cities?limit=2000`);
-  allCities = cities;
-
-  citiesCountEl.textContent = `${cities.length} cities loaded`;
-
-  // Fill datalist for autocomplete
-  citiesListEl.innerHTML = "";
-  for (const c of cities) {
-    const opt = document.createElement("option");
-    opt.value = c.city_name;
-    citiesListEl.appendChild(opt);
+  if (mode === "daily") {
+    hintText.textContent = "Daily view is best for up to 2 years";
+  } else if (mode === "monthly") {
+    hintText.textContent = "Monthly aggregates";
+  } else {
+    hintText.textContent = "Yearly aggregates";
   }
 
-  // Fill country dropdown
-  const countries = unique(cities.map(c => c.country).filter(Boolean)).sort();
-  countrySelectEl.innerHTML = `<option value="ALL">All Countries</option>`;
-  for (const country of countries) {
-    const opt = document.createElement("option");
-    opt.value = country;
-    opt.textContent = country;
-    countrySelectEl.appendChild(opt);
+  if (selectedCity) runQuery();
+}
+
+function isoStartEndFromYears() {
+  let s = Number(startYear.value || 2013);
+  let e = Number(endYear.value || 2023);
+
+  if (e < s) [s, e] = [e, s];
+
+  startYear.value = s;
+  endYear.value = e;
+
+  return {
+    startISO: `${s}-01-01`,
+    endISO: `${e}-12-31`,
+  };
+}
+
+function monthName(m) {
+  return ["Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"][m - 1] || String(m);
+}
+
+function renderCityContext() {
+  const { startISO, endISO } = isoStartEndFromYears();
+
+  if (!selectedCity) {
+    cityTitle.textContent = "Select a city";
+    citySub.textContent = "—";
+    rangeText.textContent = "";
+    return;
   }
+
+  cityTitle.textContent = selectedCity.city_name;
+  citySub.textContent = `${selectedCity.country} | ${selectedCity.continent}`;
+  rangeText.textContent = `Data range: ${startISO} → ${endISO}`;
 }
 
-function getSelectedCity() {
-  const typed = citySearchEl.value.trim();
-  if (!typed) return null;
+function buildCharts(labels, temps, prcps) {
+  if (tempChart) tempChart.destroy();
+  if (prcpChart) prcpChart.destroy();
 
-  const country = countrySelectEl.value;
-  let candidates = allCities.filter(c => c.city_name === typed);
-
-  if (country !== "ALL") {
-    candidates = candidates.filter(c => c.country === country);
-  }
-
-  // if multiple same city name, take first
-  return candidates.length ? candidates[0] : null;
-}
-
-// -------- weather fetch + render --------
-async function loadWeather(station_id, start, end) {
-  // CHANGE THIS if your API uses different params.
-  // Expected API: /weather?station_id=123&start=YYYY-MM-DD&end=YYYY-MM-DD&freq=daily
-  const url = `${API_BASE}/weather?station_id=${encodeURIComponent(station_id)}&start=${start}&end=${end}&freq=daily`;
-  return fetchJSON(url);
-}
-
-function drawLineChart(canvasId, labels, values, labelName) {
-  const ctx = document.getElementById(canvasId);
-
-  const chart = new Chart(ctx, {
+  tempChart = new Chart(tempCtx, {
     type: "line",
     data: {
       labels,
       datasets: [{
-        label: labelName,
-        data: values
+        label: "Avg Temp (°C)",
+        data: temps,
+        tension: 0.25
       }]
     },
     options: {
       responsive: true,
-      plugins: { legend: { display: true } },
-      scales: {
-        x: { ticks: { maxTicksLimit: 10 } }
-      }
+      maintainAspectRatio: false
     }
   });
 
-  return chart;
+  prcpChart = new Chart(prcpCtx, {
+    type: "bar",
+    data: {
+      labels,
+      datasets: [{
+        label: "Precip (mm)",
+        data: prcps
+      }]
+    },
+    options: {
+      responsive: true,
+      maintainAspectRatio: false
+    }
+  });
 }
 
-function renderKPI(rows) {
-  const tavg = rows.map(r => safeNumber(r.tavg)).filter(v => v !== null);
-  const prcp = rows.map(r => safeNumber(r.prcp)).filter(v => v !== null);
+function renderKPIs(rows) {
+  const temps = rows.map(r => r.tavg).filter(v => typeof v === "number");
+  const prcps = rows.map(r => r.prcp).filter(v => typeof v === "number");
 
-  const avgTemp = tavg.length ? (tavg.reduce((a,b)=>a+b,0) / tavg.length) : null;
-  const totalPrcp = prcp.length ? prcp.reduce((a,b)=>a+b,0) : null;
+  const avgTemp = temps.length ? temps.reduce((a, b) => a + b, 0) / temps.length : null;
+  const totalPrcp = prcps.length ? prcps.reduce((a, b) => a + b, 0) : null;
 
-  kpiTempEl.textContent = avgTemp === null ? "—" : avgTemp.toFixed(2);
-  kpiPrcpEl.textContent = totalPrcp === null ? "—" : totalPrcp.toFixed(2);
-  kpiRowsEl.textContent = rows.length.toLocaleString();
+  kpiTemp.textContent = avgTemp === null ? "—" : avgTemp.toFixed(2);
+  kpiPrcp.textContent = totalPrcp === null ? "—" : totalPrcp.toFixed(2);
+  kpiCount.textContent = rows.length ? rows.length.toLocaleString() : "—";
+
+  const th = Number(threshold.value || 45);
+  const anyHot = rows.some(r => typeof r.tmax === "number" && r.tmax >= th);
+  badge.classList.toggle("hidden", !anyHot);
 }
 
-function renderHeatRecords(rows, threshold) {
-  heatListEl.innerHTML = "";
+function computeClimateNormals10y(dailyRows, endYearValue) {
+  const endY = Number(endYearValue);
+  const startY = endY - 9;
 
-  const hits = rows
-    .filter(r => safeNumber(r.tavg) !== null && r.tavg > threshold)
-    .slice(0, 30); // show only first 30
+  const bucket = new Map();
+  for (let m = 1; m <= 12; m++) bucket.set(m, { tSum: 0, tN: 0, pSum: 0, pN: 0 });
 
-  if (hits.length > 0) {
-    heatBadgeEl.classList.remove("hidden");
+  for (const r of dailyRows) {
+    if (!r.date) continue;
+    const y = Number(String(r.date).slice(0, 4));
+    if (y < startY || y > endY) continue;
+
+    const m = Number(String(r.date).slice(5, 7));
+    const b = bucket.get(m);
+
+    if (typeof r.tavg === "number") {
+      b.tSum += r.tavg;
+      b.tN += 1;
+    }
+    if (typeof r.prcp === "number") {
+      b.pSum += r.prcp;
+      b.pN += 1;
+    }
+  }
+
+  const out = [];
+  for (let m = 1; m <= 12; m++) {
+    const b = bucket.get(m);
+    out.push({
+      month: monthName(m),
+      tavg: b.tN ? (b.tSum / b.tN) : null,
+      prcp: b.pN ? (b.pSum / b.pN) : null
+    });
+  }
+  return out;
+}
+
+function renderNormalsTable(normals) {
+  normalsBody.innerHTML = "";
+  for (const r of normals) {
+    const tr = document.createElement("tr");
+    tr.innerHTML = `
+      <td class="py-2 pr-2 font-semibold">${r.month}</td>
+      <td class="py-2 pr-2">${r.tavg == null ? "—" : r.tavg.toFixed(1)}</td>
+      <td class="py-2 pr-2">${r.prcp == null ? "—" : r.prcp.toFixed(1)}</td>
+    `;
+    normalsBody.appendChild(tr);
+  }
+}
+
+function computeHeatRecords(dailyRows, th) {
+  const byYear = new Map();
+  const hotDates = [];
+
+  for (const r of dailyRows) {
+    if (!r.date || typeof r.tmax !== "number") continue;
+
+    if (r.tmax >= th) {
+      hotDates.push({ date: r.date, tmax: r.tmax });
+      const y = String(r.date).slice(0, 4);
+
+      if (!byYear.has(y)) {
+        byYear.set(y, { year: y, maxTemp: r.tmax, daysAbove: 1 });
+      } else {
+        const obj = byYear.get(y);
+        obj.daysAbove += 1;
+        if (r.tmax > obj.maxTemp) obj.maxTemp = r.tmax;
+      }
+    }
+  }
+
+  const years = [...byYear.values()].sort((a, b) => a.year.localeCompare(b.year));
+  hotDates.sort((a, b) => b.tmax - a.tmax);
+  return { years, hotDates: hotDates.slice(0, 20) };
+}
+
+function renderHeatRecords(th, heat) {
+  heatSubtitle.textContent = `Records exceeding ${th}°C`;
+
+  heatYearBody.innerHTML = "";
+  if (!heat.years.length) {
+    heatYearBody.innerHTML = `<tr><td class="py-2 text-slate-500" colspan="3">No heat-record years found.</td></tr>`;
   } else {
-    heatBadgeEl.classList.add("hidden");
+    for (const r of heat.years) {
+      const tr = document.createElement("tr");
+      tr.innerHTML = `
+        <td class="py-2 pr-2 font-semibold">${r.year}</td>
+        <td class="py-2 pr-2 text-red-600 font-semibold">${r.maxTemp.toFixed(1)}</td>
+        <td class="py-2 pr-2">${r.daysAbove}</td>
+      `;
+      heatYearBody.appendChild(tr);
+    }
   }
 
-  if (hits.length === 0) {
-    heatListEl.innerHTML = `<li class="text-gray-500">No heat records above ${threshold}°C in this range.</li>`;
-    return;
-  }
-
-  for (const h of hits) {
-    const li = document.createElement("li");
-    li.textContent = `${h.date} — ${Number(h.tavg).toFixed(1)}°C`;
-    heatListEl.appendChild(li);
+  if (!heat.hotDates.length) {
+    heatDateList.innerHTML = `<div class="text-slate-500">No records found.</div>`;
+  } else {
+    heatDateList.innerHTML = "";
+    for (const r of heat.hotDates) {
+      const div = document.createElement("div");
+      div.className = "flex items-center justify-between px-4 py-3 rounded-lg bg-red-50 text-red-700 font-semibold";
+      div.innerHTML = `<span>${r.date}</span><span>${r.tmax.toFixed(1)}°C</span>`;
+      heatDateList.appendChild(div);
+    }
   }
 }
 
-async function applyFilters() {
-  const city = getSelectedCity();
-  if (!city) {
-    alert("Please select a valid city from the list.");
-    return;
+function aggregateYearlyFromDaily(rows) {
+  const map = new Map();
+
+  for (const r of rows) {
+    const y = String(r.date).slice(0, 4);
+    if (!map.has(y)) {
+      map.set(y, { year: y, tSum: 0, tN: 0, pSum: 0, n: 0 });
+    }
+
+    const obj = map.get(y);
+
+    if (typeof r.tavg === "number") {
+      obj.tSum += r.tavg;
+      obj.tN += 1;
+    }
+    if (typeof r.prcp === "number") {
+      obj.pSum += r.prcp;
+    }
+    obj.n += 1;
   }
 
-  const yStart = Number(yearStartEl.value);
-  const yEnd = Number(yearEndEl.value);
-  if (!Number.isFinite(yStart) || !Number.isFinite(yEnd) || yStart > yEnd) {
-    alert("Invalid year range.");
-    return;
-  }
-
-  const threshold = Number(thresholdEl.value);
-
-  // city header
-  cityTitleEl.textContent = city.city_name;
-  cityMetaEl.textContent = `${city.country || ""} | ${city.continent || ""}`;
-  dataAvailableEl.textContent = `Data range: ${yStart} → ${yEnd}`;
-
-  const { start, end } = toISODateRange(yStart, yEnd);
-  const rows = await loadWeather(city.station_id, start, end);
-
-  renderKPI(rows);
-  renderHeatRecords(rows, threshold);
-
-  const labels = rows.map(r => r.date);
-  const tempValues = rows.map(r => safeNumber(r.tavg));
-  const prcpValues = rows.map(r => safeNumber(r.prcp));
-
-  // recreate charts
-  if (tempChart) tempChart.destroy();
-  if (prcpChart) prcpChart.destroy();
-
-  tempChart = drawLineChart("tempChart", labels, tempValues, "Avg Temp (°C)");
-  prcpChart = drawLineChart("prcpChart", labels, prcpValues, "Precip (mm)");
+  return [...map.values()].sort((a, b) => a.year.localeCompare(b.year)).map(o => ({
+    label: o.year,
+    tavg: o.tN ? (o.tSum / o.tN) : null,
+    prcp: o.pSum,
+    records: o.n
+  }));
 }
 
-// -------- init --------
-(async function init() {
+async function loadCities() {
   try {
-    await loadCities();
-  } catch (e) {
-    citiesCountEl.textContent = "Failed to load cities (check API).";
-    console.error(e);
-    alert("API not reachable. Make sure uvicorn is running on 127.0.0.1:8000");
+    statusText.textContent = "Loading cities…";
+    const citiesUrl = `${API_BASE}/cities?limit=1500`;
+    cities = await cachedFetchJson(citiesUrl);
+
+    cityList.innerHTML = "";
+    for (const c of cities) {
+      const opt = document.createElement("option");
+      opt.value = c.city_name;
+      cityList.appendChild(opt);
+    }
+
+    const countries = [...new Set(cities.map(c => c.country).filter(Boolean))].sort();
+    countrySelect.innerHTML = `<option value="">All Countries</option>`;
+    for (const name of countries) {
+      const opt = document.createElement("option");
+      opt.value = name;
+      opt.textContent = name;
+      countrySelect.appendChild(opt);
+    }
+
+    statusText.textContent = `${cities.length} cities loaded`;
+  } catch (err) {
+    console.error(err);
+    statusText.textContent = "Failed to load cities (check API)";
+  }
+}
+
+function pickCityFromInput() {
+  const name = cityInput.value?.trim();
+  if (!name) return null;
+
+  const country = countrySelect.value;
+
+  if (country) {
+    const inCountry = cities.find(c => c.city_name === name && c.country === country);
+    if (inCountry) return inCountry;
   }
 
-  applyBtn.addEventListener("click", applyFilters);
+  return cities.find(c => c.city_name === name) || null;
+}
+
+function recomputeHeatOnly() {
+  const th = Number(threshold.value || 45);
+  if (!currentHeatBaseData || !currentHeatBaseData.length) return;
+
+  renderHeatRecords(th, computeHeatRecords(currentHeatBaseData, th));
+  const anyHot = currentHeatBaseData.some(r => typeof r.tmax === "number" && r.tmax >= th);
+  badge.classList.toggle("hidden", !anyHot);
+}
+
+async function loadNormalsAndHeat(endY, th) {
+  try {
+    const normalsStart = `${endY - 9}-01-01`;
+    const normalsEnd = `${endY}-12-31`;
+    const daily10Url = `${API_BASE}/weather?station_id=${selectedCity.station_id}&start=${normalsStart}&end=${normalsEnd}`;
+    currentHeatBaseData = await cachedFetchJson(daily10Url);
+
+    renderNormalsTable(computeClimateNormals10y(currentHeatBaseData, endY));
+    renderHeatRecords(th, computeHeatRecords(currentHeatBaseData, th));
+    statusText.textContent = "OK";
+  } catch (err) {
+    console.error(err);
+    statusText.textContent = "Loaded charts, but failed to load heat/normals";
+  }
+}
+
+async function runQuery() {
+  try {
+    renderCityContext();
+    if (!selectedCity) return;
+
+    applyBtn.disabled = true;
+    applyBtn.textContent = "Loading…";
+    statusText.textContent = "Loading data…";
+
+    const { startISO, endISO } = isoStartEndFromYears();
+    const th = Number(threshold.value || 45);
+    const endY = Number(endYear.value || 2023);
+    const yearsCount = yearSpan();
+
+    if (mode === "yearly") {
+      const yearlyUrl = `${API_BASE}/weather-yearly?station_id=${selectedCity.station_id}&start_year=${startYear.value}&end_year=${endYear.value}`;
+      let yearly = [];
+
+      try {
+        yearly = await cachedFetchJson(yearlyUrl);
+      } catch (e) {
+        yearly = [];
+      }
+
+      if (Array.isArray(yearly) && yearly.length) {
+        const labels = yearly.map(r => String(r.year));
+        const temps = yearly.map(r => r.tavg);
+        const prcps = yearly.map(r => (typeof r.prcp_total === "number" ? r.prcp_total : r.prcp));
+
+        renderKPIs(yearly.map(r => ({
+          tavg: r.tavg,
+          prcp: (typeof r.prcp_total === "number" ? r.prcp_total : r.prcp),
+          tmax: r.tmax
+        })));
+        buildCharts(labels, temps, prcps);
+      } else {
+        const dailyUrl = `${API_BASE}/weather?station_id=${selectedCity.station_id}&start=${startISO}&end=${endISO}`;
+        const daily = await cachedFetchJson(dailyUrl);
+        const yearlyAgg = aggregateYearlyFromDaily(daily);
+
+        const labels = yearlyAgg.map(r => r.label);
+        const temps = yearlyAgg.map(r => r.tavg);
+        const prcps = yearlyAgg.map(r => r.prcp);
+
+        renderKPIs(yearlyAgg.map(r => ({ tavg: r.tavg, prcp: r.prcp, tmax: null })));
+        buildCharts(labels, temps, prcps);
+      }
+
+      statusText.textContent = "Main charts loaded";
+      setTimeout(() => loadNormalsAndHeat(endY, th), 50);
+      return;
+    }
+
+    if (mode === "monthly") {
+      const startM = `${startYear.value}-01`;
+      const endM = `${endYear.value}-12`;
+
+      const monthlyUrl = `${API_BASE}/weather-monthly?station_id=${selectedCity.station_id}&start=${startM}&end=${endM}`;
+      const rows = await cachedFetchJson(monthlyUrl);
+
+      const labels = rows.map(r => r.month);
+      const temps = rows.map(r => r.tavg);
+      const prcps = rows.map(r => r.prcp);
+
+      renderKPIs(rows);
+      buildCharts(labels, temps, prcps);
+
+      statusText.textContent = "Main charts loaded";
+      setTimeout(() => loadNormalsAndHeat(endY, th), 50);
+      return;
+    }
+
+    if (mode === "daily" && yearsCount > 2) {
+      statusText.textContent = "Daily range too large, using monthly aggregates for speed";
+
+      const startM = `${startYear.value}-01`;
+      const endM = `${endYear.value}-12`;
+
+      const monthlyUrl = `${API_BASE}/weather-monthly?station_id=${selectedCity.station_id}&start=${startM}&end=${endM}`;
+      const rows = await cachedFetchJson(monthlyUrl);
+
+      const labels = rows.map(r => r.month);
+      const temps = rows.map(r => r.tavg);
+      const prcps = rows.map(r => r.prcp);
+
+      renderKPIs(rows);
+      buildCharts(labels, temps, prcps);
+
+      setTimeout(() => loadNormalsAndHeat(endY, th), 50);
+      return;
+    }
+
+    const dailyUrl = `${API_BASE}/weather?station_id=${selectedCity.station_id}&start=${startISO}&end=${endISO}`;
+    const daily = await cachedFetchJson(dailyUrl);
+
+    const labels = daily.map(r => r.date);
+    const temps = daily.map(r => r.tavg);
+    const prcps = daily.map(r => r.prcp);
+
+    renderKPIs(daily);
+    buildCharts(labels, temps, prcps);
+
+    statusText.textContent = "Main charts loaded";
+
+    setTimeout(async () => {
+      try {
+        const normalsStart = `${endY - 9}-01-01`;
+        const normalsEnd = `${endY}-12-31`;
+
+        let daily10 = daily;
+        const dailyStart = String(daily?.[0]?.date || "");
+        const dailyEnd = String(daily?.[daily.length - 1]?.date || "");
+
+        if (!(dailyStart <= normalsStart && dailyEnd >= normalsEnd)) {
+          const daily10Url = `${API_BASE}/weather?station_id=${selectedCity.station_id}&start=${normalsStart}&end=${normalsEnd}`;
+          daily10 = await cachedFetchJson(daily10Url);
+        }
+
+        currentHeatBaseData = daily10;
+
+        renderNormalsTable(computeClimateNormals10y(currentHeatBaseData, endY));
+        renderHeatRecords(th, computeHeatRecords(currentHeatBaseData, th));
+        statusText.textContent = "OK";
+      } catch (err) {
+        console.error(err);
+        statusText.textContent = "Loaded charts, but failed to load heat/normals";
+      }
+    }, 50);
+
+  } catch (err) {
+    console.error(err);
+    statusText.textContent = "Failed to load data (check API)";
+  } finally {
+    applyBtn.disabled = false;
+    applyBtn.textContent = "Apply";
+  }
+}
+
+cityInput.addEventListener("change", () => {
+  selectedCity = pickCityFromInput();
+  renderCityContext();
+});
+
+countrySelect.addEventListener("change", () => {
+  selectedCity = pickCityFromInput();
+  renderCityContext();
+});
+
+threshold.addEventListener("input", recomputeHeatOnly);
+
+applyBtn.onclick = () => {
+  selectedCity = pickCityFromInput();
+  renderCityContext();
+  runQuery();
+};
+
+el("btnDaily").onclick = () => setMode("daily");
+el("btnMonthly").onclick = () => setMode("monthly");
+el("btnYearly").onclick = () => setMode("yearly");
+
+(async function init() {
+  await loadCities();
+  if (cities.length) {
+    selectedCity = cities[0];
+    cityInput.value = selectedCity.city_name;
+    renderCityContext();
+    runQuery();
+  }
 })();
