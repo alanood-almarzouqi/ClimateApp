@@ -1,8 +1,10 @@
+
 from fastapi import FastAPI, Query
 from fastapi.middleware.cors import CORSMiddleware
 from pathlib import Path
 import pandas as pd
 import numpy as np
+from typing import Any
 
 app = FastAPI(title="MetBoard API", version="1.0.0")
 
@@ -25,7 +27,7 @@ def safe_json(df: pd.DataFrame) -> pd.DataFrame:
     return df.replace([np.inf, -np.inf], np.nan).where(pd.notnull(df), None)
 
 
-def normalize_city_name(name: str) -> str:
+def normalize_city_name(name: str | None) -> str:
     if name is None:
         return ""
     return str(name).strip().lower().replace("-", "").replace(" ", "")
@@ -56,6 +58,9 @@ def unify_weather_columns(df: pd.DataFrame) -> pd.DataFrame:
     for col in ["tavg", "tmin", "tmax", "prcp"]:
         if col in df.columns:
             df[col] = pd.to_numeric(df[col], errors="coerce")
+
+    if "tmax" not in df.columns and "tavg" in df.columns:
+        df["tmax"] = df["tavg"].copy()
 
     return df
 
@@ -95,7 +100,7 @@ def load_monthly_df() -> pd.DataFrame:
 
 
 @app.get("/")
-def root():
+def root() -> dict[str, Any]:
     return {
         "name": "MetBoard API",
         "status": "ok",
@@ -110,7 +115,7 @@ def root():
 
 
 @app.get("/cities")
-def get_cities(limit: int = Query(300, ge=1, le=5000)):
+def get_cities(limit: int = Query(300, ge=1, le=5000)) -> list[dict[str, Any]]:
     try:
         df = pd.read_parquet(
             DAILY_FILE,
@@ -135,7 +140,7 @@ def get_weather(
     start: str | None = None,
     end: str | None = None,
     limit: int = Query(5000, ge=1, le=200000),
-):
+) -> list[dict[str, Any]]:
     try:
         df = load_daily_df()
 
@@ -182,7 +187,7 @@ def get_weather_monthly(
     start: str | None = None,
     end: str | None = None,
     limit: int = Query(2000, ge=1, le=100000),
-):
+) -> list[dict[str, Any]]:
     try:
         df = load_monthly_df()
 
@@ -228,7 +233,7 @@ def get_weather_yearly(
     city_name: str | None = None,
     start_year: int | None = None,
     end_year: int | None = None,
-):
+) -> list[dict[str, Any]]:
     try:
         df = load_daily_df()
 

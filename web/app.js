@@ -215,31 +215,53 @@ function renderNormalsTable(normals) {
 function computeHeatRecords(dailyRows, th) {
   const byYear = new Map();
   const hotDates = [];
+  const allDates = [];
 
   for (const r of dailyRows) {
-    if (!r.date || typeof r.tmax !== "number") continue;
+    const temp = typeof r.tmax === "number" ? r.tmax : (typeof r.tavg === "number" ? r.tavg : null);
+    if (!r.date || temp === null) continue;
 
-    if (r.tmax >= th) {
-      hotDates.push({ date: r.date, tmax: r.tmax });
-      const y = String(r.date).slice(0, 4);
+    const y = String(r.date).slice(0, 4);
+    allDates.push({ date: r.date, tmax: temp });
 
-      if (!byYear.has(y)) {
-        byYear.set(y, { year: y, maxTemp: r.tmax, daysAbove: 1 });
-      } else {
-        const obj = byYear.get(y);
-        obj.daysAbove += 1;
-        if (r.tmax > obj.maxTemp) obj.maxTemp = r.tmax;
-      }
+    if (!byYear.has(y)) {
+      byYear.set(y, { year: y, maxTemp: temp, daysAbove: 0 });
+    }
+
+    const obj = byYear.get(y);
+    if (temp > obj.maxTemp) obj.maxTemp = temp;
+    if (temp >= th) obj.daysAbove += 1;
+
+    if (temp >= th) {
+      hotDates.push({ date: r.date, tmax: temp });
     }
   }
 
   const years = [...byYear.values()].sort((a, b) => a.year.localeCompare(b.year));
   hotDates.sort((a, b) => b.tmax - a.tmax);
-  return { years, hotDates: hotDates.slice(0, 20) };
+
+  const fallback = hotDates.length === 0;
+  if (fallback) {
+    allDates.sort((a, b) => b.tmax - a.tmax);
+    const fallbackYears = [...byYear.values()]
+      .sort((a, b) => b.maxTemp - a.maxTemp)
+      .slice(0, 10)
+      .sort((a, b) => a.year.localeCompare(b.year));
+
+    return {
+      years: fallbackYears,
+      hotDates: allDates.slice(0, 20),
+      fallback: true,
+    };
+  }
+
+  return { years, hotDates: hotDates.slice(0, 20), fallback: false };
 }
 
 function renderHeatRecords(th, heat) {
-  heatSubtitle.textContent = `Records exceeding ${th}°C`;
+  heatSubtitle.textContent = heat.fallback
+    ? `No days exceeded ${th}°C — showing hottest records instead`
+    : `Records exceeding ${th}°C`;
 
   heatYearBody.innerHTML = "";
   if (!heat.years.length) {
@@ -250,7 +272,7 @@ function renderHeatRecords(th, heat) {
       tr.innerHTML = `
         <td class="py-2 pr-2 font-semibold">${r.year}</td>
         <td class="py-2 pr-2 text-red-600 font-semibold">${r.maxTemp.toFixed(1)}</td>
-        <td class="py-2 pr-2">${r.daysAbove}</td>
+        <td class="py-2 pr-2">${r.daysAbove != null ? r.daysAbove : "—"}</td>
       `;
       heatYearBody.appendChild(tr);
     }
